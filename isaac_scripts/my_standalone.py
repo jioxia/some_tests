@@ -1,4 +1,3 @@
-# ============================================================
 # Isaac Sim 最小渲染示例：一盏灯 + 一个立方体 + 一台相机 → 一张 PNG
 # 运行方式（在 Isaac Sim 安装目录下执行）：
 #   python.bat D:\projects\sim\isaac_scripts\my_standalone.py

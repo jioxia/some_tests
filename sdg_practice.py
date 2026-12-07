@@ -54,3 +54,7 @@ async def capture():
     await rep.orchestrator.wait_until_complete_async()
     
 asyncio.ensure_future(capture())
+
+# 清理资源
+writer.detach()
+rp.destroy()

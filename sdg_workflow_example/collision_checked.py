@@ -2,31 +2,30 @@
 
 Each scene chooses an environment, scatters pallets, builds box stacks, and captures camera views.
 
-=========================================================================
-官方示例 collision_checked —— Isaac Sim 5.x 原版代码（学习参考，附注释）
-=========================================================================
-本文件 = SDG Workflow 官方教程 "collision_checked" 示例的 5.x 原版，保留原逻辑不动，
-仅补充注释：参数说明、关键流程，以及在 Isaac Sim 4.5 上运行的隐患（以 [隐患] 标注）。
-
-重要隐患（整体）：
-  * 本文件按 5.x API 编写（Replicator functional 新接口、experimental 模块），
-    在本机 Isaac Sim 4.5（Replicator 1.11）上直接运行会"静默失败"
-    （无输出、进程退出码 0）。4.5 可运行的移植版见 git 提交 72f1038：
-        git show 72f1038:sdg_workflow_example/collision_checked.py
-  * 与 physics_settling 不同，本脚本【不做物理仿真】——托盘/纸箱全部靠几何计算
-    直接摆到位（碰撞检查式散布），不存在 PhysX 回写/传送问题。
-
-工作流概览（run_workflow）：
-  循环构建随机场景（每场景最多 CAPTURES_PER_SCENE 帧）直到采满 num_captures 帧：
-  1) 随机选环境：warehouse 仓库场景，或 None=程序化地面（带碰撞体）；
-  2) 随机 2~5 个托盘，用隐藏采样面 + 碰撞检查散射到 5×5m 区域；
-  3) 每个托盘上随机 1~3 摞、每摞 1~5 箱（同为碰撞检查式散射，放不下就减摞重试）；
-  4) 每帧随机化相机视角（围绕托盘顶部小轨道），截帧输出到 _out_workflow_02/。
+说明：官方示例按 Isaac Sim 5.x 编写，本文件已移植到本机 Isaac Sim 4.5（Replicator 1.11）。
+5.x 原版备份在 collision_checked_original_5x.py.bak；所有改动处均以 "[4.5 改动]" 标注：
+  1. isaacsim.core.experimental.utils.bounds 在 4.5 不存在
+     → 改用 isaacsim.core.utils.bounds；其 compute_aabb(bbox_cache, prim_path, include_children)
+       参数顺序与返回格式（[minx,miny,minz,maxx,maxy,maxz]）与 5.x 实验版不同；
+  2. omni.replicator.core.scripts.functional.utils 不存在 → 自写 get_world_position（USD 计算）；
+  3. rep.functional.create / modify 在 Replicator 1.11 不存在
+     → 场景搭建与姿态修改改用 pxr USD API（reference 用 add_reference_to_stage）；
+  4. rep.functional.randomizer.scatter_2d 不存在
+     → 自写 _place_rects 做 2D 拒绝采样 scatter，用轴对齐包围盒（AABB）做碰撞检查，
+       替代原版的网格碰撞烘焙检查；失败重试次数用完后抛 ValueError，与原版行为对齐；
+  5. 原版为 scatter_2d 创建的不可见采样面（plane）在 4.5 方案里不再需要，直接按区域尺寸采样；
+  6. rep.rng.ReplicatorRNG 独立使用时内部 generator 恒为 None → 直接用 numpy 的 default_rng；
+  7. rep.functional.physics.apply_collider 在 1.11 存在，调用保持不变；
+  8. 相机 look_at 参数 → 手写朝向矩阵写入 xformOp:transform；
+  9. render_product 的相机参数改为 prim 路径字符串，其余（BasicWriter + DiskBackend、
+     orchestrator.step、DLSS 设置）与官方一致。
 """
 
 import math
 import os
 from typing import Any
+
+import numpy as np
 
 # 启动配置 - 必须先导入 SimulationApp 并实例化，之后才能导入 omni/isaacsim 模块
 from isaacsim import SimulationApp
@@ -35,43 +34,42 @@ simulation_app = SimulationApp({"headless": True,
                                 "width": 512,
                                 "height": 512,
                                 "extra_args": ["--/app/vulkan=false"]})  # 强制 D3D12 渲染后端，否则会走 Vulkan 并在启动阶段崩溃
-# [隐患] headless 下 Kit 会吞掉未捕获的 Python 异常（进程退出码仍为 0），
-#        排查"运行了没输出"问题时必须翻 log 里的 Traceback，不能只看退出码。
 
 import argparse
 
 import carb
 import carb.settings
-# [隐患] isaacsim.core.experimental.utils.bounds 是 5.x 实验模块，4.5 不存在；
-#        4.5 对应 isaacsim.core.utils.bounds，且 compute_aabb 参数顺序不同
-#        （bbox_cache 在前、按 prim 路径计算，返回 [minx,miny,minz,maxx,maxy,maxz]）。
-import isaacsim.core.experimental.utils.bounds as bounds_utils
 import omni.replicator.core as rep
 import omni.usd
+# [4.5 改动] 原为 isaacsim.core.experimental.utils.bounds（5.x 才有）
+import isaacsim.core.utils.bounds as bounds_utils
+# [4.5 改动] 原版用 rep.functional.create.reference，这里改用 4.5 的 USD 引用工具
+from isaacsim.core.utils.stage import add_reference_to_stage
 from isaacsim.storage.native import get_assets_root_path
-# [隐患] functional.utils（get_world_position 所在模块）是 5.x 新路径，4.5 不存在；
-#        移植版用 ComputeLocalToWorldTransform 自写世界坐标查询。
-from omni.replicator.core.scripts.functional import utils as rep_utils
+from pxr import Gf, Semantics, Usd, UsdGeom, UsdLux
 
-# ============================== 全局参数 ==============================
-DEFAULT_ENV_URLS = [          # 环境二选一（随机抽取）：仓库场景 / None=程序化地面
+# 全局参数
+DEFAULT_ENV_URLS = [
     "/Isaac/Environments/Simple_Warehouse/warehouse.usd",
     None,
 ]
-PALLET_URL = "/Isaac/Environments/Simple_Warehouse/Props/SM_PaletteA_01.usd"   # 托盘资产
-BOX_URLS = [                  # 纸箱资产（两种规格，逐摞随机选）
+PALLET_URL = "/Isaac/Environments/Simple_Warehouse/Props/SM_PaletteA_01.usd"
+BOX_URLS = [
     "/Isaac/Environments/Simple_Warehouse/Props/SM_CardBoxC_01.usd",
     "/Isaac/Environments/Simple_Warehouse/Props/SM_CardBoxD_01.usd",
 ]
 
-TOTAL_CAPTURES = 5          # 总采集帧数（--num-captures 的默认值）
-CAPTURES_PER_SCENE = 3      # 每个随机场景最多采几帧（5 帧 → 两个场景：3+2）
-RESOLUTION = (1280, 720)    # 渲染分辨率
-RT_SUBFRAMES = 8            # 每张截图渲染的收敛子帧数；太低会有 ghosting（残影）等伪影
-PALLET_COUNT_RANGE = range(2, 6)      # 每场景随机托盘数：2~5 个
-STACK_COUNT_RANGE = range(1, 4)       # 每托盘随机摞数：1~3 摞
-BOXES_PER_STACK_RANGE = range(1, 6)   # 每摞随机箱数：1~5 箱
-STACK_SCATTER_AREA_SCALE = 0.9         # 摞的散布区域 = 托盘顶面尺寸 × 0.9（四周留边）
+TOTAL_CAPTURES = 5
+CAPTURES_PER_SCENE = 3
+RESOLUTION = (1280, 720)
+RT_SUBFRAMES = 8
+PALLET_COUNT_RANGE = range(2, 6)
+STACK_COUNT_RANGE = range(1, 4)
+BOXES_PER_STACK_RANGE = range(1, 6)
+STACK_SCATTER_AREA_SCALE = 0.9
+# [4.5 改动] 原版 scatter_2d 采样面的尺寸由 plane 的 scale(5,5) 决定，这里改为显式区域边长
+PALLET_SCATTER_AREA_SIZE = (5.0, 5.0)
+CAMERA_PATH = "/World/SDG/Camera"
 
 parser = argparse.ArgumentParser()
 parser.add_argument(
@@ -83,75 +81,148 @@ parser.add_argument(
 args, _ = parser.parse_known_args()
 
 
-def create_pallets_on_floor(scene_scope_path: str, assets_root_path: str, rng: Any) -> list[Any]:
-    """Create and scatter pallets on a hidden floor plane.
+def define_semantics(prim: Usd.Prim, semantic_class: str) -> None:
+    """Tag a prim with a semantic class so it shows up in the segmentation maps."""
+    sem = Semantics.SemanticsAPI.Apply(prim, "Semantics")
+    sem.CreateSemanticTypeAttr().Set("class")
+    sem.CreateSemanticDataAttr().Set(semantic_class)
+
+
+def set_pose(
+    prim: Usd.Prim,
+    *,
+    translate: tuple | None = None,
+    rotate_xyz: tuple | None = None,
+    scale: float | tuple | None = None,
+) -> None:
+    """Author the prim's pose through translate/orient/scale xform ops."""
+    xformable = UsdGeom.Xformable(prim)
+    ops = {op.GetOpName(): op for op in xformable.GetOrderedXformOps()}
+    if translate is not None:
+        translate_op = ops.get("xformOp:translate") or xformable.AddTranslateOp()
+        translate_op.Set(Gf.Vec3d(*translate))
+    if rotate_xyz is not None:
+        orient_op = ops.get("xformOp:orient") or xformable.AddOrientOp()
+        rx, ry, rz = rotate_xyz
+        rotation = (
+            Gf.Rotation(Gf.Vec3d(0.0, 0.0, 1.0), rz)
+            * Gf.Rotation(Gf.Vec3d(0.0, 1.0, 0.0), ry)
+            * Gf.Rotation(Gf.Vec3d(1.0, 0.0, 0.0), rx)
+        )
+        quat = rotation.GetQuat()
+        orient_op.Set(Gf.Quatf(quat.GetReal(), Gf.Vec3f(*quat.GetImaginary())))
+    if scale is not None:
+        scale_vec = (scale, scale, scale) if isinstance(scale, float) else scale
+        scale_op = ops.get("xformOp:scale") or xformable.AddScaleOp()
+        scale_op.Set(Gf.Vec3f(*scale_vec))
+
+
+def get_world_position(prim: Usd.Prim) -> Gf.Vec3d:
+    """Return the prim's world-space translation.
+
+    [4.5 改动] 原版用 rep_utils.get_world_position（omni.replicator.core.scripts.functional.utils，
+    5.x 才有）；场景层级均为单位变换，直接用 USD 计算世界变换。
+    """
+    return UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default()).ExtractTranslation()
+
+
+def compute_prim_aabb(prim: Usd.Prim, bbox_cache: UsdGeom.BBoxCache) -> np.ndarray:
+    """Compute an AABB including children.
+
+    [4.5 改动] 原版 bounds_utils.compute_aabb(pallet, bbox_cache=..., include_children=True)；
+    4.5 的工具函数签名是 compute_aabb(bbox_cache, prim_path, include_children)，按路径计算。
+    """
+    return bounds_utils.compute_aabb(bbox_cache, str(prim.GetPath()), include_children=True)
+
+
+def _rects_overlap(a: tuple, b: tuple, padding: float) -> bool:
+    return not (
+        a[2] + padding <= b[0] or b[2] + padding <= a[0] or a[3] + padding <= b[1] or b[3] + padding <= a[1]
+    )
+
+
+def _place_rects(
+    rng: Any,
+    footprints: list[tuple],
+    center_xy: tuple,
+    area_wh: tuple,
+    max_attempts: int = 200,
+) -> list[tuple]:
+    """Sample non-overlapping 2D positions inside an area.
+
+    [4.5 改动] 原版用 rep.functional.randomizer.scatter_2d(check_for_collisions=True)；
+    这里用拒绝采样 + 轴对齐包围盒碰撞检查替代，找不到位置时抛 ValueError（与原版一致的失败语义）。
+    """
+    placed_rects: list[tuple] = []
+    points: list[tuple] = []
+    cx, cy = center_xy
+    for fw, fh in footprints:
+        lim_x = max(area_wh[0] * 0.5 - fw * 0.5, 0.0)
+        lim_y = max(area_wh[1] * 0.5 - fh * 0.5, 0.0)
+        for _ in range(max_attempts):
+            x = cx + float(rng.uniform(-lim_x, lim_x))
+            y = cy + float(rng.uniform(-lim_y, lim_y))
+            rect = (x - fw * 0.5, y - fh * 0.5, x + fw * 0.5, y + fh * 0.5)
+            if all(not _rects_overlap(rect, other, 0.02) for other in placed_rects):
+                placed_rects.append(rect)
+                points.append((x, y))
+                break
+        else:
+            raise ValueError("could not place all items without overlap")
+    return points
+
+
+def create_pallets_on_floor(scene_scope_path: str, assets_root_path: str, rng: Any) -> list[Usd.Prim]:
+    """Create and scatter pallets on the floor.
 
     Args:
         scene_scope_path: Parent scope under which to create scene prims.
         assets_root_path: Root URL prepended to the pallet asset path.
-        rng: Replicator random generator that samples pallet count and placement.
+        rng: numpy random generator that samples pallet count and placement.
 
     Returns:
-        Pallet prims scattered across the floor plane.
+        Pallet prims scattered across the floor.
     """
-    # 重要内容：
-    #   - 隐藏 plane 是 scatter_2d 的"采样面"：5×5m、不可见（visible=False），
-    #     只参与碰撞检查散射，不会出现在渲染图里；
-    #   - 托盘初始位置 (i*2, 0, 1) 只是临时排开，随后被 scatter_2d 重摆；
-    #   - 托盘绕 Z 随机旋转 0/90/180/270°（保持与地面贴合）。
-    # [隐患] rep.functional.create.plane/reference 与 randomizer.scatter_2d 都是
-    #        5.x 接口；scatter_2d(check_for_collisions=True) 内部用网格碰撞烘焙
-    #        判断重叠，4.5（Replicator 1.11）完全没有；移植版改为自写 2D AABB
-    #        拒绝采样（失败抛 ValueError，与原版行为语义一致）。
-    pallet_count = int(rng.generator.choice(PALLET_COUNT_RANGE))
-    # Use a hidden floor plane as a sampling surface so scattered pallets avoid each other.
-    floor_plane = rep.functional.create.plane(
-        parent=scene_scope_path,
-        name="PalletScatterPlane",
-        position=(0.0, 0.0, 0.0),
-        scale=(5.0, 5.0, 1.0),
-        visible=False,
-    )
-
+    pallet_count = int(rng.integers(PALLET_COUNT_RANGE.start, PALLET_COUNT_RANGE.stop))
     pallets = []
     for i in range(pallet_count):
-        pallets.append(
-            rep.functional.create.reference(
-                usd_path=assets_root_path + PALLET_URL,
-                parent=scene_scope_path,
-                name=f"Pallet_{i}",
-                position=(i * 2.0, 0.0, 1.0),
-                rotation=(0.0, 0.0, float(rng.generator.choice([0.0, 90.0, 180.0, 270.0]))),
-                semantics={"class": "pallet"},
-            )
+        # [4.5 改动] rep.functional.create.reference → add_reference_to_stage + set_pose；
+        # 原版 semantics={"class": "pallet"} 参数 → define_semantics（根 prim 与子 Mesh 都打标）
+        pallet_prim = add_reference_to_stage(
+            usd_path=assets_root_path + PALLET_URL,
+            prim_path=f"{scene_scope_path}/Pallet_{i}",
         )
+        set_pose(
+            pallet_prim,
+            translate=(i * 2.0, 0.0, 0.0),
+            rotate_xyz=(0.0, 0.0, float(rng.choice([0.0, 90.0, 180.0, 270.0]))),
+        )
+        define_semantics(pallet_prim, "pallet")
+        for child_prim in Usd.PrimRange(pallet_prim):
+            if child_prim.IsA(UsdGeom.Mesh):
+                define_semantics(child_prim, "pallet")
+        pallets.append(pallet_prim)
 
     simulation_app.update()
-    rep.functional.randomizer.scatter_2d(pallets, floor_plane, check_for_collisions=True, rng=rng)
-    simulation_app.update()
-
-    # 重要内容：用包围盒量出托盘底面高度，把原点抬高到"底面正好落在地面 z=0"。
-    # [隐患] bounds_utils.compute_aabb(pallet, bbox_cache=...) 的调用风格是 5.x
-    #        实验版签名；rep_utils.get_world_position 也来自 5.x 的 functional.utils。
+    # [4.5 改动] scatter_2d 换成 _place_rects；先用包围盒算出每个托盘的落地高度与占地尺寸
     bbox_cache = bounds_utils.create_bbox_cache()
+    footprints = []
+    floor_offsets = []
     for pallet in pallets:
-        aabb = bounds_utils.compute_aabb(pallet, bbox_cache=bbox_cache, include_children=True)
-        origin = rep_utils.get_world_position(pallet)
-        origin_to_bottom = float(origin[2] - aabb[2])
-        # Move the pallet origin so the measured bottom sits on the floor.
-        rep.functional.modify.pose(
-            pallet,
-            position_value=(float(origin[0]), float(origin[1]), origin_to_bottom),
-            write_to_usd=True,
-        )
-
+        aabb = compute_prim_aabb(pallet, bbox_cache)
+        footprints.append((float(aabb[3] - aabb[0]), float(aabb[4] - aabb[1])))
+        floor_offsets.append(float(-aabb[2]))
+    positions = _place_rects(rng, footprints, (0.0, 0.0), PALLET_SCATTER_AREA_SIZE)
+    for pallet, (x, y), floor_offset in zip(pallets, positions, floor_offsets):
+        # 让测量出的底面正好落在 z=0 地面上（原版是 modify.pose + write_to_usd）
+        set_pose(pallet, translate=(x, y, floor_offset))
     simulation_app.update()
     return pallets
 
 
 def create_stacks_on_pallet(
-    scene_scope_path: str, pallet_index: int, pallet: Any, assets_root_path: str, rng: Any
-) -> list[Any]:
+    scene_scope_path: str, pallet_index: int, pallet: Usd.Prim, assets_root_path: str, rng: Any
+) -> list[Usd.Prim]:
     """Create randomized box stacks on a pallet.
 
     Args:
@@ -159,28 +230,19 @@ def create_stacks_on_pallet(
         pallet_index: Index used to generate unique prim names for this pallet.
         pallet: Pallet prim whose bounds define the stack area.
         assets_root_path: Root URL prepended to each box asset path.
-        rng: Replicator random generator that samples stack counts, assets, and placement.
+        rng: numpy random generator that samples stack counts, assets, and placement.
 
     Returns:
         Box prims arranged into stacks on the pallet.
 
     Raises:
-        ValueError: If Replicator cannot scatter even one stack on the pallet.
+        ValueError: If no stack can be scattered on the pallet.
     """
-    # 重要内容：
-    #   - 摞高 = 单箱高度 × 随机箱数（height_count 即一摞的箱数）；
-    #   - origin_to_bottom 是"原点到底面的偏移"——参考资产的轴心靠近箱底，
-    #     堆叠时从托盘顶面 z 起逐层加上 box_height；
-    #   - 采样用"托盘顶面 × 0.9"的隐藏 plane + offset（抬高半步，避免与托盘
-    #     碰撞烘焙网格相交而被判为碰撞）；
-    #   - 放不下时从栈数据里弹掉一摞、删 prim 后重试（Warning 会打印），
-    #     最后一摞都放不下才抛 ValueError 向上传播。
-    # [隐患] plane/scatter_2d/modify.pose/get_world_position/compute_aabb 均为
-    #        5.x 接口，4.5 不存在（见文件头移植要点）。
+    stage = omni.usd.get_context().get_stage()
     bbox_cache = bounds_utils.create_bbox_cache()
-    pallet_bounds = bounds_utils.compute_aabb(pallet, bbox_cache=bbox_cache, include_children=True)
-    pallet_origin = rep_utils.get_world_position(pallet)
-    stack_count = int(rng.generator.choice(STACK_COUNT_RANGE))
+    pallet_bounds = compute_prim_aabb(pallet, bbox_cache)
+    pallet_origin = get_world_position(pallet)
+    stack_count = int(rng.integers(STACK_COUNT_RANGE.start, STACK_COUNT_RANGE.stop))
     pallet_top_z = float(pallet_bounds[5])
     pallet_center_x = float(pallet_origin[0])
     pallet_center_y = float(pallet_origin[1])
@@ -190,20 +252,22 @@ def create_stacks_on_pallet(
     base_boxes = []
     stack_data = []
     for i in range(stack_count):
-        box_url = BOX_URLS[int(rng.generator.integers(0, len(BOX_URLS)))]
-        box = rep.functional.create.reference(
+        box_url = BOX_URLS[int(rng.integers(0, len(BOX_URLS)))]
+        box_prim = add_reference_to_stage(
             usd_path=assets_root_path + box_url,
-            parent=scene_scope_path,
-            name=f"Pallet_{pallet_index}_BoxStack_{i}_Base",
-            position=(i * 2.0, 0.0, pallet_top_z + 1.0),
-            semantics={"class": "cardbox"},
+            prim_path=f"{scene_scope_path}/Pallet_{pallet_index}_BoxStack_{i}_Base",
         )
-        base_boxes.append(box)
+        set_pose(box_prim, translate=(i * 2.0, 0.0, pallet_top_z + 1.0))
+        define_semantics(box_prim, "cardbox")
+        for child_prim in Usd.PrimRange(box_prim):
+            if child_prim.IsA(UsdGeom.Mesh):
+                define_semantics(child_prim, "cardbox")
+        base_boxes.append(box_prim)
         stack_data.append(
             {
-                "box": box,
+                "box": box_prim,
                 "url": assets_root_path + box_url,
-                "height_count": int(rng.generator.choice(BOXES_PER_STACK_RANGE)),
+                "height_count": int(rng.integers(BOXES_PER_STACK_RANGE.start, BOXES_PER_STACK_RANGE.stop)),
             }
         )
 
@@ -211,8 +275,8 @@ def create_stacks_on_pallet(
     bbox_cache = bounds_utils.create_bbox_cache()
     max_box_height = 0.0
     for stack in stack_data:
-        aabb = bounds_utils.compute_aabb(stack["box"], bbox_cache=bbox_cache, include_children=True)
-        origin = rep_utils.get_world_position(stack["box"])
+        aabb = compute_prim_aabb(stack["box"], bbox_cache)
+        origin = get_world_position(stack["box"])
         stack["size"] = (
             float(aabb[3] - aabb[0]),
             float(aabb[4] - aabb[1]),
@@ -222,25 +286,15 @@ def create_stacks_on_pallet(
         stack["origin_to_bottom"] = float(origin[2] - aabb[2])
         max_box_height = max(max_box_height, stack["size"][2])
 
-    # Scatter stack bases on a hidden plane smaller than the pallet top.
-    scatter_plane = rep.functional.create.plane(
-        parent=scene_scope_path,
-        name=f"Pallet_{pallet_index}_StackScatterPlane",
-        position=(pallet_center_x, pallet_center_y, pallet_top_z),
-        scale=(pallet_size_x * STACK_SCATTER_AREA_SCALE, pallet_size_y * STACK_SCATTER_AREA_SCALE, 1.0),
-        visible=False,
-    )
-
-    # 重要内容：碰撞检查式重试循环——scatter_2d 放不下时抛 ValueError，
-    #   这里捕获后"减一摞再试"，直到能放下或只剩一摞（再失败就让异常抛出）。
+    # [4.5 改动] 原版在托盘顶面创建一个 0.9 倍尺寸的不可见 plane 再 scatter_2d；
+    # 这里直接以托盘中心为原点、按区域尺寸做拒绝采样，不再创建采样面
     while True:
         try:
-            rep.functional.randomizer.scatter_2d(
-                base_boxes,
-                scatter_plane,
-                offset=max_box_height * 0.5,
-                check_for_collisions=True,
-                rng=rng,
+            stack_positions = _place_rects(
+                rng,
+                [(stack["size"][0], stack["size"][1]) for stack in stack_data],
+                (pallet_center_x, pallet_center_y),
+                (pallet_size_x * STACK_SCATTER_AREA_SCALE, pallet_size_y * STACK_SCATTER_AREA_SCALE),
             )
             break
         except ValueError:
@@ -248,77 +302,82 @@ def create_stacks_on_pallet(
                 raise
             stack_data.pop()
             removed_box = base_boxes.pop()
-            omni.usd.get_context().get_stage().RemovePrim(removed_box.GetPath())
+            stage.RemovePrim(removed_box.GetPath())
             print(
                 f"[SDG] Warning: could not scatter {len(base_boxes) + 1} stacks on pallet {pallet_index}; "
                 f"retrying with {len(base_boxes)}."
             )
             simulation_app.update()
-    simulation_app.update()
 
-    # 重要内容：层叠时上层箱子直接按 box_height 逐层叠加（几何摆位，非物理堆叠）。
     all_boxes = list(base_boxes)
     for stack_idx, stack in enumerate(stack_data):
         _, _, box_height = stack["size"]
         origin_to_bottom = stack["origin_to_bottom"]
-        origin = rep_utils.get_world_position(stack["box"])
-        origin_x = float(origin[0])
-        origin_y = float(origin[1])
+        origin_x = float(stack_positions[stack_idx][0])
+        origin_y = float(stack_positions[stack_idx][1])
 
-        rep.functional.modify.pose(
-            stack["box"],
-            position_value=(origin_x, origin_y, pallet_top_z + origin_to_bottom),
-            write_to_usd=True,
-        )
+        # Referenced box assets use an origin near the bottom, so keep this offset when stacking.
+        set_pose(stack["box"], translate=(origin_x, origin_y, pallet_top_z + origin_to_bottom))
 
         for level in range(1, stack["height_count"]):
-            all_boxes.append(
-                rep.functional.create.reference(
-                    usd_path=stack["url"],
-                    parent=scene_scope_path,
-                    name=f"Pallet_{pallet_index}_BoxStack_{stack_idx}_{level}",
-                    position=(origin_x, origin_y, pallet_top_z + origin_to_bottom + box_height * level),
-                    semantics={"class": "cardbox"},
-                )
+            level_prim = add_reference_to_stage(
+                usd_path=stack["url"],
+                prim_path=f"{scene_scope_path}/Pallet_{pallet_index}_BoxStack_{stack_idx}_{level}",
             )
+            set_pose(
+                level_prim,
+                translate=(origin_x, origin_y, pallet_top_z + origin_to_bottom + box_height * level),
+            )
+            define_semantics(level_prim, "cardbox")
+            for child_prim in Usd.PrimRange(level_prim):
+                if child_prim.IsA(UsdGeom.Mesh):
+                    define_semantics(child_prim, "cardbox")
+            all_boxes.append(level_prim)
 
     return all_boxes
 
 
-def randomize_camera(camera: Any, pallet: Any, rng: Any) -> None:
+def randomize_camera(camera: Usd.Prim, pallet: Usd.Prim, rng: Any) -> None:
     """Randomize a camera pose around the selected pallet.
 
     Args:
         camera: Camera prim to position and orient.
         pallet: Pallet prim whose bounds define the camera target.
-        rng: Replicator random generator that samples the orbit position.
+        rng: numpy random generator that samples the orbit position.
     """
-    # 重要内容：目标点 = 托盘位置 + 包围盒顶 + 0.5m；相机在 2.4~3.2m 轨道上
-    #   随机方位角、高出目标 1.4~2.2m，始终 look_at 目标。
-    # [隐患] modify.pose(look_at=...) 是 5.x 接口；移植版用朝向矩阵写
-    #        xformOp:transform（Usd 相机沿本地 -Z 观察）。
     bbox_cache = bounds_utils.create_bbox_cache()
-    pallet_bounds = bounds_utils.compute_aabb(pallet, bbox_cache=bbox_cache, include_children=True)
-    pallet_origin = rep_utils.get_world_position(pallet)
+    pallet_bounds = compute_prim_aabb(pallet, bbox_cache)
+    pallet_origin = get_world_position(pallet)
     target = (
         float(pallet_origin[0]),
         float(pallet_origin[1]),
         float(pallet_bounds[5] + 0.5),
     )
-    theta = float(rng.generator.uniform(0.0, 2.0 * math.pi))
-    radius = float(rng.generator.uniform(2.4, 3.2))
-    height = float(rng.generator.uniform(1.4, 2.2))
-    rep.functional.modify.pose(
-        camera,
-        position_value=(
-            target[0] + radius * math.cos(theta),
-            target[1] + radius * math.sin(theta),
-            target[2] + height,
-        ),
-        look_at_value=target,
-        look_at_up_axis=(0, 0, 1),
-        write_to_usd=True,
+    theta = float(rng.uniform(0.0, 2.0 * math.pi))
+    radius = float(rng.uniform(2.4, 3.2))
+    height = float(rng.uniform(1.4, 2.2))
+    # [4.5 改动] 原版 modify.pose(look_at=...) → 手写相机朝向矩阵；Usd 相机沿本地 -Z 观察，
+    # Gf 行向量约定下前三行为本地轴世界方向、第四行为位置
+    eye = Gf.Vec3d(
+        target[0] + radius * math.cos(theta),
+        target[1] + radius * math.sin(theta),
+        target[2] + height,
     )
+    look_at = Gf.Vec3d(*target)
+    up = Gf.Vec3d(0.0, 0.0, 1.0)
+    forward = (look_at - eye).GetNormalized()
+    right = Gf.Cross(forward, up).GetNormalized()
+    up_corrected = Gf.Cross(right, forward)
+    matrix = Gf.Matrix4d()
+    matrix.SetRow(0, Gf.Vec4d(right[0], right[1], right[2], 0.0))
+    matrix.SetRow(1, Gf.Vec4d(up_corrected[0], up_corrected[1], up_corrected[2], 0.0))
+    matrix.SetRow(2, Gf.Vec4d(-forward[0], -forward[1], -forward[2], 0.0))
+    matrix.SetRow(3, Gf.Vec4d(eye[0], eye[1], eye[2], 1.0))
+    xformable = UsdGeom.Xformable(camera)
+    transform_op = next((op for op in xformable.GetOrderedXformOps() if op.GetOpName() == "xformOp:transform"), None)
+    if transform_op is None:
+        transform_op = xformable.AddTransformOp()
+    transform_op.Set(matrix)
 
 
 def run_workflow(num_captures: int) -> None:
@@ -333,7 +392,7 @@ def run_workflow(num_captures: int) -> None:
         return
 
     # Create a clean stage for this tutorial workflow.
-    # 建全新空 stage，保证单次运行内场景从零开始。
+    # [4.5 改动] 原版依赖 SimulationApp 的默认空 stage；这里显式新建，保证多次运行互不污染
     omni.usd.get_context().new_stage()
     stage = omni.usd.get_context().get_stage()
     if stage is None:
@@ -347,28 +406,27 @@ def run_workflow(num_captures: int) -> None:
     carb.settings.get_settings().set("rtx/post/dlss/execMode", 2)
 
     # Seed the randomizer so re-running the script produces the same scene.
-    # [隐患] 4.5 中 ReplicatorRNG 独立使用时内部 generator 恒为 None →
-    #        所有 rng.generator.xxx 取样调用会崩；
-    #        移植版改用 numpy.random.default_rng(seed=42)。
-    rng = rep.rng.ReplicatorRNG(seed=42)
+    # [4.5 改动] rep.rng.ReplicatorRNG 独立使用时内部 generator 不初始化（恒为 None），直接用 numpy
+    rng = np.random.default_rng(seed=42)
 
-    # [隐患] rep.functional.create.*（xform/scope/dome_light/camera/reference/plane）
-    #        在 4.5 不存在；移植版改用 pxr：UsdGeom.Xform/Scope/Camera、
-    #        UsdLux.DomeLight、add_reference_to_stage。
-    rep.functional.create.xform(name="World")
-    rep.functional.create.xform(parent="/World", name="SDG")
+    UsdGeom.Xform.Define(stage, "/World")
+    UsdGeom.Xform.Define(stage, "/World/SDG")
 
-    # Keep generated SDG content separate from the randomized environment.
-    rep.functional.create.dome_light(intensity=500, parent="/World/SDG", name="DomeLight")
+    # [4.5 改动] rep.functional.create.dome_light → UsdLux.DomeLight
+    dome_light = UsdLux.DomeLight.Define(stage, "/World/SDG/DomeLight")
+    dome_light.CreateIntensityAttr(500.0)
 
     # Use one camera and move it to each pallet before capturing.
-    cam = rep.functional.create.camera(position=(3, 3, 3), look_at=(0, 0, 0), parent="/World/SDG", name="Camera")
-    rp = rep.create.render_product(cam, RESOLUTION, name="rp_workflow_02")
+    # [4.5 改动] rep.functional.create.camera → UsdGeom.Camera（朝向由 randomize_camera 写入）
+    camera_prim = UsdGeom.Camera.Define(stage, CAMERA_PATH)
+    camera_prim.CreateFocalLengthAttr(24.0)
+    camera_prim.CreateHorizontalApertureAttr(20.955)
+    camera_prim.CreateVerticalApertureAttr(20.955 * RESOLUTION[1] / RESOLUTION[0])
+    camera_prim.CreateClippingRangeAttr(Gf.Vec2f(1.0, 1000000.0))
+    rp = rep.create.render_product(str(camera_prim.GetPath()), RESOLUTION, name="rp_workflow_02")
     rp.hydra_texture.set_updates_enabled(False)
 
     # Attach a `BasicWriter` to save RGB and colorized semantic labels.
-    # 重要内容：rgb=True + semantic_segmentation=True + colorize=True——
-    #   同时产出原图、语义索引图与彩色语义图；输出到 _out_workflow_02/。
     backend = rep.backends.get("DiskBackend")
     out_dir = os.path.join(os.getcwd(), "_out_workflow_02")
     backend.initialize(output_dir=out_dir)
@@ -391,9 +449,7 @@ def run_workflow(num_captures: int) -> None:
         randomization_count += 1
         print(f"[SDG] Randomization {randomization_count}")
 
-        # Use a unique scene scope per randomization so Replicator's scatter mesh cache stays fresh.
-        # 重要内容：每次随机化都换新的 scene scope——旧场景整体删除后，
-        #   Replicator 散射用的 mesh 缓存仍可能指向旧网格，换 scope 可强制刷新。
+        # Use a unique scene scope per randomization so generated content stays fresh.
         scene_scope_name = f"Scene_{randomization_count}"
         scene_scope_path = f"/World/SDG/{scene_scope_name}"
 
@@ -403,50 +459,41 @@ def run_workflow(num_captures: int) -> None:
             stage.RemovePrim(prev_scene_scope_path)
         simulation_app.update()
 
-        rep.functional.create.scope(name="Environment", parent="/World")
+        UsdGeom.Scope.Define(stage, environment_scope_path)
         # Pick an environment; None means use a generated ground plane.
-        env_url = DEFAULT_ENV_URLS[int(rng.generator.integers(0, len(DEFAULT_ENV_URLS)))]
+        env_url = DEFAULT_ENV_URLS[int(rng.integers(0, len(DEFAULT_ENV_URLS)))]
         if env_url is None:
-            # 程序化地面：100×100 的 plane + 碰撞体
-            # [隐患] create.plane/apply_collider 为 5.x 接口；移植版用 100×100×0.1
-            #        薄立方体 + approximation="boundingCube"。
-            ground = rep.functional.create.plane(
-                parent=environment_scope_path,
-                name="GroundPlane",
-                scale=(100, 100, 1),
-            )
-            rep.functional.physics.apply_collider(ground)
+            # [4.5 改动] rep.functional.create.plane → 薄立方体地面（可见 + 顶面在 z=0），
+            # 碰撞体用 boundingCube 近似；4.5 的 apply_collider 本身可直接沿用
+            ground = UsdGeom.Cube.Define(stage, f"{environment_scope_path}/GroundPlane")
+            ground.CreateSizeAttr(1.0)
+            set_pose(ground.GetPrim(), translate=(0.0, 0.0, -0.05), scale=(100.0, 100.0, 0.1))
+            rep.functional.physics.apply_collider(ground.GetPrim(), approximation="boundingCube")
         else:
-            rep.functional.create.reference(
+            add_reference_to_stage(
                 usd_path=assets_root_path + env_url,
-                parent=environment_scope_path,
-                name="Scene",
+                prim_path=f"{environment_scope_path}/Scene",
             )
 
-        rep.functional.create.scope(name=scene_scope_name, parent="/World/SDG")
+        UsdGeom.Scope.Define(stage, scene_scope_path)
         prev_scene_scope_path = scene_scope_path
 
         # Choose the pallet count, scatter them, shuffle the order, then build stacks.
-        # 重要内容：先 shuffle 托盘顺序再逐托盘堆箱，让每个托盘获得堆叠的机会更均匀。
         pallets = create_pallets_on_floor(scene_scope_path, assets_root_path, rng)
         pallet_order = list(range(len(pallets)))
-        rng.generator.shuffle(pallet_order)
+        rng.shuffle(pallet_order)
         pallets = [pallets[i] for i in pallet_order]
         for pallet_idx, pallet in enumerate(pallets):
             create_stacks_on_pallet(scene_scope_path, pallet_idx, pallet, assets_root_path, rng)
 
         captures_this_scene = min(CAPTURES_PER_SCENE, num_captures - capture_count)
         for capture_idx in range(captures_this_scene):
-            # 重要内容：相机轮流对准不同托盘（capture_idx % 托盘数），
-            #   并在截帧前重新随机化轨道视角。
             pallet = pallets[capture_idx % len(pallets)]
-            randomize_camera(cam, pallet, rng)
+            randomize_camera(camera_prim.GetPrim(), pallet, rng)
 
             capture_count += 1
             print(f"[SDG] Capture {capture_count}/{num_captures}")
             rp.hydra_texture.set_updates_enabled(True)
-            # 重要内容：orchestrator.step 只截这一帧；rt_subframes=8 让渲染内部收敛，
-            #   前后开关 hydra_texture updates 避免平时浪费 GPU。
             rep.orchestrator.step(rt_subframes=RT_SUBFRAMES)
             rp.hydra_texture.set_updates_enabled(False)
 

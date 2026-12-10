@@ -27,9 +27,7 @@ some_tests/
 │       └── semantic_segmentation_labels_0000.json
 └── sdg_workflow_example/                   第 8 周：SDG Workflow 官方示例（5.x 原版 + 注释）
     ├── physics_settling.py                 官方托盘坠落物理堆叠流程（5.x 原版，附参数/隐患注释）
-    ├── physics_settling_original_5x.py.bak physics_settling 的无注释原版备份
-    ├── collision_checked.py                官方碰撞检测式托盘堆箱流程（5.x 原版，附参数/隐患注释）
-    └── collision_checked_original_5x.py.bak collision_checked 的无注释原版备份
+    └── collision_checked.py                官方碰撞检测式托盘堆箱流程（5.x 原版，附参数/隐患注释）
 ```
 
 `sdg_workflow_example` 运行后会生成 `_out_workflow_01_render/`、`_out_workflow_01_physics/`、`_out_workflow_02/` 输出目录（内容为 RGB、语义分割图与 metadata），此处不展开。

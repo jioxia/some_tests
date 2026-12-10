@@ -32,7 +32,7 @@ camera = rep.create.camera(position=(100,100,100), look_at=(30,0,50))
 rp = rep.create.render_product(camera, (512, 512))
 
 import os
-out_dir = os.path.join(os.getcwd(), "/sdg_scripts/_week7_sdg_output")
+out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_week7_sdg_output")
 os.makedirs(out_dir, exist_ok=True)
 print(f"[info] output dir:{out_dir}")
 
@@ -52,7 +52,7 @@ writer.attach(rp)
 
 # 触发采集，同步等待完成
 rep.orchestrator.run(num_frames=1)  # 只采一帧，不设置 num 会一直写
-rep.orchestrator.wait_until_complete()
+rep.orchestrator.wait_until_complete()  # 等待写入完成再关闭
 
 # 清理资源
 writer.detach()

@@ -71,9 +71,9 @@ args, _ = parser.parse_known_args()
 
 def define_semantics(prim: Usd.Prim, semantic_class: str) -> None:
     """Tag a prim with a semantic class so it shows up in the segmentation maps."""
-    sem = Semantics.SemanticsAPI.Apply(prim, "Semantics")
-    sem.CreateSemanticTypeAttr().Set("class")
-    sem.CreateSemanticDataAttr().Set(semantic_class)
+    sem = Semantics.SemanticsAPI.Apply(prim, "Semantics")   # 给这个 prim 挂上语义 API
+    sem.CreateSemanticTypeAttr().Set("class")               # 语义类型：class
+    sem.CreateSemanticDataAttr().Set(semantic_class)        # 类别值：如 "robot"、"pallet"
 
 
 def set_pose(
@@ -84,9 +84,11 @@ def set_pose(
     scale: float | tuple | None = None,
 ) -> None:
     """Author the prim's pose through translate/orient/scale xform ops.
-
+    
     物理沉降后 PhysX 会把刚体的 xform 栈重写为 translate/orient/scale；这里按 op 名称
     查找/创建对应属性，不再经过 XformCommonAPI 的 rotateXYZ 约定，避免两套旋转表示叠加。
+    
+    功能：随机化托盘/箱子的位置，相机朝向时，先 GetOrderedXformOps()，查有没有 translate/orient/scale，没有就 Add * Op 再加上 Set 值
     """
     xformable = UsdGeom.Xformable(prim)
     ops = {op.GetOpName(): op for op in xformable.GetOrderedXformOps()}
@@ -117,14 +119,16 @@ def randomize_distractors(stage: Usd.Stage, distractor_paths: list[Sdf.Path], rn
         stage: Stage that holds the distractor prims.
         distractor_paths: Distractor prim paths to reposition, rotate, scale, and recolor.
         rng: numpy random generator that supplies deterministic samples.
+        
+        功能：每次采集前，把一批"干扰物"（cube/sphere/cylinder/cone 小几何体）随机摆位、旋转、缩放、染色——这是域随机化（domain randomization）的一部分，让 5 张图的背景各不相同，训练数据更有多样性。
     """
     count = len(distractor_paths)
-    angles = rng.uniform(0.0, 2.0 * math.pi, count) # 在圆环上均匀采样角度，避免干扰物扎堆
-    radii = rng.uniform(0.9, 1.4, count)    # 半径范围 0.9~1.4，保证干扰物在托盘外围但不至于太远
-    heights = rng.uniform(0.15, 0.45, count)
-    rotations = rng.uniform((0.0, 0.0, 0.0), (45.0, 45.0, 360.0), size=(count, 3))
-    scales = rng.uniform(0.1, 0.2, count)
-    colors = rng.uniform(0.0, 1.0, size=(count, 3))
+    angles = rng.uniform(0.0, 2.0 * math.pi, count) # 圆环上的角度，在圆环上均匀采样角度，避免干扰物扎堆
+    radii = rng.uniform(0.9, 1.4, count)            # 离托盘的距离，半径范围 0.9~1.4，保证干扰物在托盘外围但不至于太远
+    heights = rng.uniform(0.15, 0.45, count)        # 悬浮高度
+    rotations = rng.uniform((0.0, 0.0, 0.0), (45.0, 45.0, 360.0), size=(count, 3))  # 欧拉角
+    scales = rng.uniform(0.1, 0.2, count)           # 整体缩到 10~20cm
+    colors = rng.uniform(0.0, 1.0, size=(count, 3)) # 三个通道随机 → 随机颜色
     for path, angle, radius, height, rotation, scale, color in zip(
         distractor_paths, angles, radii, heights, rotations, scales, colors
     ):
@@ -343,6 +347,9 @@ def writeback_physx_poses(stage: Usd.Stage, prim_paths: list[Sdf.Path]) -> None:
     rep.functional.physics.simulate() 直接调用 IPhysx 接口，不经过 omni.physx 的 USD 写回，
     结果只在 PhysX 内部；不手动同步的话渲染读到的还是沉降前的姿态。
     场景层级（/SDG 等）均为单位变换，PhysX 的全局位姿可直接作为本地 op 值写入。
+    
+    功能：物理沉降后把 PhysX 位姿写回 USD——就是重新包一次 Xformable、重新按名字拿 op。
+    这也是脚本头注释"根因 6"的来源：PhysX 会重写 xform 栈，旧的 op 句柄会失效，所以每次按路径重新取，而不能缓存。
     """
     physx = omni.physx.get_physx_interface()
     for path in prim_paths:
@@ -441,7 +448,7 @@ def run_workflow(*, physics_only: bool, num_captures: int) -> None:
     pallet_mesh_paths = []
     for prim in Usd.PrimRange(pallet_prim):
         if prim.IsA(UsdGeom.Mesh):
-            rep.functional.physics.apply_collider(prim, approximation="convexHull")
+            rep.functional.physics.apply_collider(prim, approximation="convexHull") # 使这块网格成为碰撞体
             define_semantics(prim, "pallet")
             pallet_mesh_paths.append(prim.GetPath())
     rep.functional.physics.apply_rigid_body(
@@ -470,12 +477,16 @@ def run_workflow(*, physics_only: bool, num_captures: int) -> None:
     cam.CreateVerticalApertureAttr(20.955 * RESOLUTION[1] / RESOLUTION[0])
     cam.CreateClippingRangeAttr(Gf.Vec2f(1.0, 1000000.0))
     rp = rep.create.render_product(str(cam.GetPath()), RESOLUTION, name="rp_workflow_01")
+    
     # Disable render products by default and only enable them at capture time.
     rp.hydra_texture.set_updates_enabled(False)
 
     # Attach a `BasicWriter` to save the data
     backend = rep.backends.get("DiskBackend")
-    out_dir = os.path.join(os.getcwd(), f"_out_workflow_01_{'physics' if physics_only else 'render'}")
+    # 输出固定写到脚本所在目录，不随启动终端的工作目录漂移
+    out_dir = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), f"_out_workflow_01_{'physics' if physics_only else 'render'}"
+    )
     backend.initialize(output_dir=out_dir)
     print(f"[SDG] Output directory: {out_dir}")
     writer = rep.writers.get("BasicWriter")

@@ -17,10 +17,11 @@ some_tests/
 │   └── _sdg_robot_output/                  机器人渲染结果
 └── sdg_workflow_example/                   第 8 周：SDG Workflow 官方示例（已移植到 4.5）
     ├── physics_settling.py                 官方托盘坠落物理堆叠流程
-    └── collision_checked.py                官方碰撞检测式托盘堆箱流程
+    ├── collision_checked.py                官方碰撞检测式托盘堆箱流程
+    └── physics_distractors.py              变体实验：干扰物也参与物理（高空投放、落地碰撞翻滚）
 ```
 
-`sdg_workflow_example` 运行后会生成 `_out_workflow_01_render/`、`_out_workflow_01_physics/`、`_out_workflow_02/` 输出目录（内容为 RGB、语义分割图与 metadata），此处不展开。
+`sdg_workflow_example` 运行后会生成 `_out_workflow_01_render/`、`_out_workflow_01_physics/`、`_out_workflow_02/` 输出目录（内容为 RGB、语义分割图与 metadata），此处不展开；运行 `physics_distractors.py` 另生成 `_out_distractors_render/`、`_out_distractors_physics/`。所有输出目录都固定创建在脚本所在目录下，不受启动终端的工作目录影响。
 
 ## 任务说明
 
@@ -39,6 +40,7 @@ D:\isaac-sim-standalone-4.5.0-windows-x86_64\python.bat D:\projects\sdg_scripts\
 D:\isaac-sim-standalone-4.5.0-windows-x86_64\python.bat D:\projects\sdg_scripts\sdg_robot.py
 D:\isaac-sim-standalone-4.5.0-windows-x86_64\python.bat D:\projects\sdg_workflow_example\physics_settling.py
 D:\isaac-sim-standalone-4.5.0-windows-x86_64\python.bat D:\projects\sdg_workflow_example\collision_checked.py
+D:\isaac-sim-standalone-4.5.0-windows-x86_64\python.bat D:\projects\sdg_workflow_example\physics_distractors.py
 ```
 
 脚本中通过 `extra_args=["--/app/vulkan=false"]` 强制使用 D3D12 渲染后端，避免 Vulkan 在部分显卡驱动上启动崩溃。
@@ -48,6 +50,7 @@ D:\isaac-sim-standalone-4.5.0-windows-x86_64\python.bat D:\projects\sdg_workflow
 `sdg_workflow_example` 中两个脚本已从官方 5.x 示例移植到 4.5（差异与根因记录在脚本头注释），默认各采集 5 帧，均支持 `--num-captures N` 调整帧数：
 
 - `physics_settling.py`：托盘上抛箱坠落堆叠，分「渲染回放」「纯物理」两种模式各采集一轮；
-- `collision_checked.py`：随机场景中碰撞检查式散布托盘与箱堆，每帧随机化相机视角。
+- `collision_checked.py`：随机场景中碰撞检查式散布托盘与箱堆，每帧随机化相机视角；
+- `physics_distractors.py`：在 `physics_settling` 基础上的变体实验——干扰物改为动态刚体，每次采集前从空中重新投放，会与地面/托盘/箱子碰撞（物理开销更大、结果更「乱」；脚本自带一块不可见碰撞地面）。
 
 带逐行注释的 5.x 原版（研读用）见提交 1fbe1b0：`git show 1fbe1b0:sdg_workflow_example/physics_settling.py`。

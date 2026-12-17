@@ -344,6 +344,8 @@ def randomize_camera(camera: Usd.Prim, pallet: Usd.Prim, rng: Any) -> None:
         camera: Camera prim to position and orient.
         pallet: Pallet prim whose bounds define the camera target.
         rng: numpy random generator that samples the orbit position.
+        
+        功能：相机朝向没有现成 look-at 参数，代码自己算 4×4 矩阵，然后 AddTransformOp()（或找到已有的 xformOp:transform）直接 Set 一个矩阵。
     """
     bbox_cache = bounds_utils.create_bbox_cache()
     pallet_bounds = compute_prim_aabb(pallet, bbox_cache)
@@ -428,7 +430,8 @@ def run_workflow(num_captures: int) -> None:
 
     # Attach a `BasicWriter` to save RGB and colorized semantic labels.
     backend = rep.backends.get("DiskBackend")
-    out_dir = os.path.join(os.getcwd(), "_out_workflow_02")
+    # 输出固定写到脚本所在目录，不随启动终端的工作目录漂移
+    out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_out_workflow_02")
     backend.initialize(output_dir=out_dir)
     print(f"[SDG] Output directory: {out_dir}")
     writer = rep.writers.get("BasicWriter")
